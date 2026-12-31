@@ -1,10 +1,6 @@
 import Foundation
 import Logging
 
-#if !os(Linux)
-    import EventSource
-#endif
-
 #if canImport(FoundationNetworking)
     import FoundationNetworking
 #endif
@@ -647,7 +643,7 @@ public actor HTTPClientTransport: Transport {
             var eventCount = 0
             var hadDataEvent = false
 
-            for try await event in stream.events {
+            for try await event in ClientSSEEventStream(bytes: stream) {
                 eventCount += 1
 
                 if Task.isCancelled {
@@ -684,3 +680,170 @@ public actor HTTPClientTransport: Transport {
         }
     #endif
 }
+
+// MARK: - Minimal WHATWG Server-Sent Events Parser
+
+#if !os(Linux)
+    /// Parsed Server-Sent Event matching the subset consumed by `HTTPClientTransport`.
+    internal struct ClientSSEEvent: Equatable, Sendable {
+        var id: String?
+        var event: String?
+        var data: String
+        var retry: Int?
+    }
+
+    /// Incremental WHATWG Server-Sent Events line parser (pure Foundation, zero third-party deps).
+    internal struct ClientSSELineParser: Sendable {
+        private var dataLines: [String] = []
+        private var eventType: String?
+        private var eventID: String?
+        private var hasEventID = false
+        private var retryMs: Int?
+        private var isFirstLine = true
+
+        mutating func feed(line rawLine: String) -> ClientSSEEvent? {
+            var line = rawLine
+            if isFirstLine {
+                isFirstLine = false
+                if line.hasPrefix("\u{FEFF}") {
+                    line.removeFirst()
+                }
+            }
+
+            if line.isEmpty {
+                return dispatchEvent()
+            }
+
+            if line.first == ":" {
+                return nil
+            }
+
+            let field: Substring
+            let value: Substring
+            if let colonIndex = line.firstIndex(of: ":") {
+                field = line[..<colonIndex]
+                var afterColon = line.index(after: colonIndex)
+                if afterColon < line.endIndex && line[afterColon] == " " {
+                    afterColon = line.index(after: afterColon)
+                }
+                value = line[afterColon...]
+            } else {
+                field = line[...]
+                value = line[line.endIndex...]
+            }
+
+            switch field {
+            case "event":
+                eventType = String(value)
+            case "data":
+                dataLines.append(String(value))
+            case "id":
+                if !value.contains("\0") {
+                    eventID = String(value)
+                    hasEventID = true
+                }
+            case "retry":
+                if !value.isEmpty, value.allSatisfy(\.isASCII), value.allSatisfy(\.isNumber),
+                   let parsed = Int(value)
+                {
+                    retryMs = parsed
+                }
+            default:
+                break
+            }
+            return nil
+        }
+
+        private mutating func dispatchEvent() -> ClientSSEEvent? {
+            let hadAnyField = !dataLines.isEmpty || eventType != nil || hasEventID || retryMs != nil
+            defer {
+                dataLines.removeAll(keepingCapacity: true)
+                eventType = nil
+                eventID = nil
+                hasEventID = false
+                retryMs = nil
+            }
+            guard hadAnyField else { return nil }
+            return ClientSSEEvent(
+                id: hasEventID ? eventID : nil,
+                event: eventType,
+                data: dataLines.joined(separator: "\n"),
+                retry: retryMs
+            )
+        }
+    }
+
+    internal struct ClientSSEEventStream<Bytes: AsyncSequence>: AsyncSequence where Bytes.Element == UInt8 {
+        typealias Element = ClientSSEEvent
+
+        private let bytes: Bytes
+
+        init(bytes: Bytes) {
+            self.bytes = bytes
+        }
+
+        struct AsyncIterator: AsyncIteratorProtocol {
+            private var byteIterator: Bytes.AsyncIterator
+            private var parser = ClientSSELineParser()
+            private var lineBuffer: [UInt8] = []
+            private var pendingCR = false
+            private var finished = false
+
+            init(byteIterator: Bytes.AsyncIterator) {
+                self.byteIterator = byteIterator
+            }
+
+            mutating func next() async throws -> ClientSSEEvent? {
+                while !finished {
+                    guard let byte = try await byteIterator.next() else {
+                        finished = true
+                        if pendingCR {
+                            pendingCR = false
+                            if let event = emitCurrentLine() {
+                                return event
+                            }
+                        }
+                        if !lineBuffer.isEmpty {
+                            let event = emitCurrentLine()
+                            if let event {
+                                return event
+                            }
+                        }
+                        return nil
+                    }
+
+                    if pendingCR {
+                        pendingCR = false
+                        if byte == 0x0A { // LF completes CRLF
+                            continue
+                        }
+                    }
+
+                    if byte == 0x0D { // CR
+                        pendingCR = true
+                        if let event = emitCurrentLine() {
+                            return event
+                        }
+                    } else if byte == 0x0A { // LF
+                        if let event = emitCurrentLine() {
+                            return event
+                        }
+                    } else {
+                        lineBuffer.append(byte)
+                    }
+                }
+                return nil
+            }
+
+            private mutating func emitCurrentLine() -> ClientSSEEvent? {
+                let line = String(decoding: lineBuffer, as: UTF8.self)
+                lineBuffer.removeAll(keepingCapacity: true)
+                return parser.feed(line: line)
+            }
+        }
+
+        func makeAsyncIterator() -> AsyncIterator {
+            AsyncIterator(byteIterator: bytes.makeAsyncIterator())
+        }
+    }
+#endif
