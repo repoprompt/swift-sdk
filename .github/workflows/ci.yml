@@ -62,6 +62,8 @@ jobs:
           swift-version: 6.1.0
 
       - name: Build Swift executables
+        env:
+          MCP_ENABLE_CONFORMANCE_SERVER: "1"
         run: |
           swift build --product mcp-everything-client
           swift build --product mcp-everything-server
@@ -107,6 +109,8 @@ jobs:
         with:
           swift-version: "6.1.0"
       - name: Build Documentation
+        env:
+          MCP_ENABLE_DOCC: "1"
         run: swift package generate-documentation --target MCP --warnings-as-errors
 
   static-linux-sdk-build:
